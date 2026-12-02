@@ -11,15 +11,29 @@ Both the registry read and the write use the bump-only ops key AGENT_VERSION_BUM
 
 The path -> agent mapping is read live from agent_registry (raw rows, include_core=false, plus the
 `core_claude` row). Nothing here names an agent:
-  agent_profiles/<dir>/<file>.md          -> the agent in the file's frontmatter `name:`
-  agent_profiles/<dir>/<sub>/**           -> the agent whose registry canonical_path covers the path
+  agent_profiles/<dir>/<file>.md          -> the agent in the file's frontmatter `name:`; with no `name:`, the agent
+                                             whose canonical_path covers the file (as below)
+  agent_profiles/<dir>/<sub>/**           -> the agent whose registry canonical_path covers the path. A directory
+                                             canonical_path covers its tree; a FILE canonical_path covers the files in its
+                                             own directory, unless another row's canonical_path lives there too (a shared
+                                             parent such as agent_profiles/ or hermes_profiles/ is never covered)
   skills_library/<skill>/**               -> agents whose `skills` list it; core_claude's -> the core group
+  system/aelpha-scope/**, hooks_library/aelpha/** -> the aelpha-scope agents: live rows whose `runtime_target` is a
+                                             JSON object with an `aelpha` key (what deploy-claude_mac select_aelpha reads)
+  system/caelos-scope/**, hooks_library/omp/**    -> the omp-scope agents: live rows whose `harness` includes `oh-my-pi`
+  hooks_library/codex/**                  -> live rows whose `harness` includes `codex`, plus agents whose `hooks` list it
+  hooks_library/lib/**                    -> the core group plus the aelpha-scope and omp-scope agents (see below), plus
+                                             agents whose `hooks` list it
   hooks_library/**  (by file name)        -> agents whose `hooks` list it;  core_claude's -> the core group
   system/olympus1-scope/native_hermes_plugins/<plugin>/** -> agents whose `hooks` list plugin:<plugin>
   system/vault-scope/vault-mcp.json       -> subscribers (`mcp_servers`) of each server entry that changed
   system/bin/*.sh                         -> subscribers of the vault-mcp.json servers that reference it
   CORE_PREFIXES / CORE_PATHS              -> the core group
 The core group is every non-Retired row whose harness equals core_claude's. Retired agents never bump.
+hooks_library/lib is an APPROXIMATION: deploy-claude_mac copies the whole tree to the Claude runtime (core group) and
+installs into each omp-family runtime only the lib files its guard scripts name (omp_guard_files: a fixed-point walk
+over constants in the deploy). Reproducing that walk would copy the deploy's script list into this script, so a lib
+file bumps the union of the three runtimes instead. That can over-bump a runtime the file never reaches; it cannot miss one.
 IGNORE_* paths never reach an agent's runtime. Anything neither mapped nor ignored is UNMAPPED: it is
 printed, raises a ::warning:: and goes to Daniel's Telegram in one message per run — never dropped silently.
 Paths are escaped wherever they reach a log line, so a path can never open a workflow command.
@@ -46,6 +60,8 @@ OPS = 'https://nova-caelum-ops-production.up.railway.app/mcp'
 WRITE_VERB = 'bump_agent_versions'
 CORE_ROW = 'core_claude'
 RETIRED = 'Retired'
+OMP_HARNESS = 'oh-my-pi'   # harness labels, not agent names: the registry enum values
+CODEX_HARNESS = 'codex'
 NULL_SHA = '0' * 40
 UNMAPPED_ALERT_PATHS = 10
 SHA = re.compile(r'^[0-9a-f]{40}$')
@@ -97,6 +113,11 @@ def items(value):
     return names
 
 
+def labels(value):
+    """A registry enum-array column as a set; tolerates a bare string."""
+    return {value} if isinstance(value, str) else set(value or ())
+
+
 class Registry:
     def __init__(self, rows, core):
         if not core.get('harness'):
@@ -112,14 +133,45 @@ class Registry:
             return (listed & self.live) | self.core_group, True
         return listed & self.live, bool(listed)
 
-    def owner_of(self, path):
-        """The agent whose registry canonical_path is this path or a directory containing it."""
+    def canonical_paths(self):
         for name, row in sorted(self.rows.items()):
             cp = (row.get('canonical_path') or '').strip()
             cp = cp[len('_agentOS/'):] if cp.startswith('_agentOS/') else cp
-            if cp and (path == cp or (cp.endswith('/') and path.startswith(cp))):
+            if cp:
+                yield name, cp
+
+    def owner_of(self, path):
+        """The agent whose registry canonical_path is this path, a directory containing it, or a file in the same
+        directory as it. That last case needs the directory to be the agent's own: when another row's canonical_path
+        also lives in it (or it is agent_profiles/ itself) the directory is shared and covers nothing."""
+        cps = list(self.canonical_paths())
+        for name, cp in cps:
+            if path == cp or (cp.endswith('/') and path.startswith(cp)):
+                return name
+        for name, cp in cps:
+            home = str(PurePosixPath(cp).parent) + '/'
+            if cp.endswith('/') or home == 'agent_profiles/' or not path.startswith(home):
+                continue
+            if not any(other != name and (ocp + '/').startswith(home) for other, ocp in cps):
                 return name
         return None
+
+    def with_harness(self, label):
+        return {n for n in self.live if label in labels(self.rows[n].get('harness'))}
+
+    def aelpha_agents(self):
+        """The rows select_aelpha in deploy-claude_mac can select: runtime_target is a JSON object with an `aelpha` key."""
+        found = set()
+        for name in self.live:
+            target = self.rows[name].get('runtime_target')
+            if isinstance(target, str):
+                try:
+                    target = json.loads(target)
+                except ValueError:
+                    continue  # legacy prose is not an Aelpha target
+            if isinstance(target, dict) and 'aelpha' in target:
+                found.add(name)
+        return found
 
 
 def fetch_registry(rpc):
@@ -208,7 +260,10 @@ class Mapper:
                 return 'unmapped', None, 'persona directory holds a non-markdown file'
             name = frontmatter_name(self.show(path))
             if not name:
-                return 'unmapped', None, 'persona file has no frontmatter name'
+                owner = self.reg.owner_of(path)
+                if owner is None:
+                    return 'unmapped', None, 'persona file has no frontmatter name and no canonical_path covers it'
+                return 'bump', {owner} & self.reg.live, f'persona file of {owner} (no frontmatter name)'
             if name not in self.reg.rows:
                 return 'unmapped', None, f'persona name {name} is not an agent_registry row'
             return 'bump', {name} & self.reg.live, f'persona of {name}'
@@ -219,6 +274,15 @@ class Mapper:
             return 'bump', {owner} & self.reg.live, f'profile tree of {owner}'
         if parts[0] == 'skills_library' and len(parts) >= 3:
             return 'bump', self.reg.listers('skills', parts[1])[0], f'skill {parts[1]}'
+        if path.startswith('system/aelpha-scope/') or path.startswith('hooks_library/aelpha/'):
+            return 'bump', self.reg.aelpha_agents(), 'aelpha scope'
+        if path.startswith('system/caelos-scope/') or path.startswith('hooks_library/omp/'):
+            return 'bump', self.reg.with_harness(OMP_HARNESS), 'omp scope'
+        if path.startswith('hooks_library/codex/'):
+            return 'bump', self.reg.with_harness(CODEX_HARNESS) | self.reg.listers('hooks', parts[-1])[0], 'codex hooks'
+        if path.startswith('hooks_library/lib/'):
+            shared = self.reg.core_group | self.reg.aelpha_agents() | self.reg.with_harness(OMP_HARNESS)
+            return 'bump', shared | self.reg.listers('hooks', parts[-1])[0], 'shared hook library'
         if parts[0] == 'hooks_library':
             agents, listed = self.reg.listers('hooks', parts[-1])
             if not listed:
