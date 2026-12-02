@@ -32,8 +32,24 @@ ROWS = {
                'mcp_servers': 'context7', 'canonical_path': '_agentOS/agent_profiles/hermes_profiles/vulcan/'},
     'codex': {'harness': 'codex', 'proposed_lifecycle': 'Test', 'skills': 're0',
               'hooks': 'PreToolUse:cloudflare-deploy-pointer.py (/etc/codex managed)', 'mcp_servers': None},
+    'monet': {'harness': ['codex'], 'proposed_lifecycle': None, 'skills': None, 'hooks': None, 'mcp_servers': None},
+    'palette-ci': {'harness': ['codex'], 'proposed_lifecycle': 'Alpha', 'skills': None, 'hooks': None, 'mcp_servers': None},
+    # Shaped like the live rows: aelpha's runtime_target is the JSON object select_aelpha reads; tenkage's is prose
+    # (no aelpha key) and its harness lists both labels; caelos-relay shares the aelpha label but has no runtime_target.
+    'aelpha': {'harness': ['aelpha'], 'proposed_lifecycle': 'Test', 'skills': 'shower', 'hooks': 'Mirrors the omp set', 'mcp_servers': 'gaetway',
+               'canonical_path': '_agentOS/agent_profiles/aelpha_profiles/aelpha/EGO.md',
+               'runtime_target': json.dumps({'aelpha': {'machines': ['macbook'], 'user_scope': '~/.aelpha/agent',
+                                                        'profile': '_agentOS/agent_profiles/aelpha_profiles/aelpha/'}})},
+    'tenkage': {'harness': ['oh-my-pi', 'aelpha'], 'proposed_lifecycle': 'Alpha', 'skills': 'shower', 'hooks': 'nc-guard (omp extension)',
+                'mcp_servers': 'gaetway', 'canonical_path': '_agentOS/agent_profiles/tenkage/',
+                'runtime_target': 'Mac/PC runtime: ~/.omp/agent, written only by deploy-claude_mac'},
+    'caelos-relay': {'harness': ['aelpha'], 'proposed_lifecycle': 'Alpha', 'skills': None, 'hooks': None, 'mcp_servers': None,
+                     'canonical_path': None, 'runtime_target': 'systemd user unit on olympus1'},
 }
 CORE_GROUP = {'chief-pm', 'designer', 'engineer'}
+AELPHA_AGENTS = {'aelpha'}
+OMP_AGENTS = {'tenkage'}
+CODEX_AGENTS = {'codex', 'monet', 'palette-ci'}
 
 MCP_BEFORE = {'mcpServers': {
     'nova-caelum-ops': {'type': 'http', 'url': 'https://ops.example/mcp', 'headersHelper': '{{HOME}}/.claude/bin/ops-headers.sh'},
@@ -154,7 +170,7 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(set(plan.bumps), {'codex'})
 
     def test_hook_no_registry_row_lists_is_unmapped(self):
-        plan = plan_for(['hooks_library/taskgraph-audit.sh', 'hooks_library/lib/load-secrets.sh'])
+        plan = plan_for(['hooks_library/taskgraph-audit.sh', 'hooks_library/new-hook.sh'])
         self.assertEqual(plan.bumps, {})
         self.assertEqual(len(plan.unmapped), 2)
 
@@ -219,6 +235,84 @@ class MappingTests(unittest.TestCase):
         self.assertEqual(set(plan_for(['system/bin/fal-headers.sh'], files, files).bumps), {'designer'})
         unref = plan_for(['system/bin/handle.sh'], files, files)
         self.assertEqual((unref.bumps, [p for p, _ in unref.unmapped]), ({}, ['system/bin/handle.sh']))
+
+
+class HarnessScopeTests(unittest.TestCase):
+    """One case per path the 30-day tally reported UNMAPPED. Every expectation comes from registry fixtures."""
+
+    def assertMaps(self, path, agents, **kw):
+        plan = plan_for([path], **kw)
+        self.assertEqual(plan.unmapped, [], path)
+        self.assertEqual(set(plan.bumps), agents, path)
+
+    def test_aelpha_scope_config_bumps_the_agents_the_aelpha_deploy_selects(self):
+        self.assertMaps('system/aelpha-scope/config.yml', AELPHA_AGENTS)
+
+    def test_aelpha_scope_selects_by_runtime_target_key_not_by_the_harness_label(self):
+        plan = plan_for(['system/aelpha-scope/models.yml', 'hooks_library/aelpha/nc-guard/index.ts'])
+        self.assertNotIn('caelos-relay', plan.bumps)  # same harness label, no aelpha runtime_target
+        self.assertNotIn('tenkage', plan.bumps)       # harness lists aelpha, runtime_target is prose
+
+    def test_aelpha_extension_bumps_the_aelpha_agents(self):
+        self.assertMaps('hooks_library/aelpha/nc-concision/index.ts', AELPHA_AGENTS)
+
+    def test_omp_scope_config_bumps_the_agents_on_the_oh_my_pi_harness(self):
+        self.assertMaps('system/caelos-scope/caelos-config.yml', OMP_AGENTS)
+
+    def test_omp_extension_bumps_the_oh_my_pi_agents(self):
+        self.assertMaps('hooks_library/omp/nc-guard/index.ts', OMP_AGENTS)
+
+    def test_codex_hooks_bump_the_agents_on_the_codex_harness(self):
+        for path in ('hooks_library/codex/codex-vault-flood-guard.py', 'hooks_library/codex/hooks.json'):
+            with self.subTest(path=path):
+                self.assertMaps(path, CODEX_AGENTS)
+
+    def test_shared_hook_library_bumps_core_plus_both_omp_family_scopes(self):
+        for path in ('hooks_library/lib/vault_flood.py', 'hooks_library/lib/load-secrets.sh'):
+            with self.subTest(path=path):
+                self.assertMaps(path, CORE_GROUP | AELPHA_AGENTS | OMP_AGENTS)
+
+    def test_persona_without_frontmatter_falls_back_to_the_directory_canonical_path(self):
+        for path in ('agent_profiles/tenkage/AGENTS.md', 'agent_profiles/tenkage/user.md'):
+            with self.subTest(path=path):
+                self.assertMaps(path, OMP_AGENTS, after={path: '# no frontmatter\n'})
+
+    def test_a_file_canonical_path_covers_the_files_in_its_own_directory(self):
+        self.assertMaps('agent_profiles/aelpha_profiles/aelpha/user.md', AELPHA_AGENTS)
+
+    def test_a_file_canonical_path_never_widens_to_a_shared_parent(self):
+        rows = json.loads(json.dumps(ROWS))
+        rows['legacy'] = {'harness': 'hermes-agent', 'proposed_lifecycle': 'Beta', 'skills': None, 'hooks': None, 'mcp_servers': None,
+                          'canonical_path': '_agentOS/agent_profiles/hermes_profiles/Legacy.md'}
+        rows['loose'] = {'harness': 'claude-code', 'proposed_lifecycle': 'Beta', 'skills': None, 'hooks': None, 'mcp_servers': None,
+                         'canonical_path': '_agentOS/agent_profiles/loose.md'}
+        reg = avb.Registry(rows, dict(CORE))
+        paths = ['agent_profiles/hermes_profiles/user.md', 'agent_profiles/user.md']
+        plan = avb.build_plan(FakeRepo(paths, after={p: 'x' for p in paths}), BEFORE, AFTER, reg)
+        self.assertEqual(plan.bumps, {})
+        self.assertEqual(sorted(p for p, _ in plan.unmapped), sorted(paths))
+
+    def test_nothing_is_named_in_code_renaming_every_agent_keeps_the_mapping(self):
+        rename = {'aelpha': 'zeta', 'tenkage': 'omega', 'monet': 'kappa'}
+        rows = {rename.get(n, n): dict(r) for n, r in json.loads(json.dumps(ROWS)).items()}
+        rows['zeta']['canonical_path'] = '_agentOS/agent_profiles/aelpha_profiles/zeta/EGO.md'
+        rows['omega']['canonical_path'] = '_agentOS/agent_profiles/omega/'
+        reg = avb.Registry(rows, dict(CORE))
+        cases = {'system/aelpha-scope/config.yml': {'zeta'}, 'system/caelos-scope/caelos-config.yml': {'omega'},
+                 'hooks_library/codex/hooks.json': {'codex', 'kappa', 'palette-ci'},
+                 'agent_profiles/omega/AGENTS.md': {'omega'}, 'agent_profiles/aelpha_profiles/zeta/user.md': {'zeta'}}
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                plan = avb.build_plan(FakeRepo([path], after={path: 'x'}), BEFORE, AFTER, reg)
+                self.assertEqual((set(plan.bumps), plan.unmapped), (expected, []))
+
+    def test_a_genuinely_new_scope_is_still_unmapped_and_still_alerts(self):
+        notify = Notifier()
+        code, out, rpc = run(['system/new-scope/x.yml'], notify=notify)
+        self.assertEqual((code, rpc.writes()), (0, []))
+        self.assertIn('UNMAPPED system/new-scope/x.yml', out)
+        self.assertEqual(len(notify.sent), 1)
+        self.assertIn('- system/new-scope/x.yml', notify.sent[0])
 
 
 class ParseTests(unittest.TestCase):
