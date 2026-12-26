@@ -1,0 +1,66 @@
+name: Repo tests
+
+# Runs a repository's full test suite before its pull request merges. Every repository created by the gateway's
+# work.kickoff calls it from a job `tests`, and its `baseline` job (the one that merges) needs `tests`.
+#
+# What it runs:
+#   1. scripts/test.sh, when the repository has one. That file is the whole answer; nothing below runs.
+#   2. Otherwise each stack that has test files: `npm test`, and pytest.
+#   3. No test files: passes and says so. Test files that nothing here can run: fails and says what to add.
+#
+# GitHub-hosted on purpose: olympus1 is small and serves Hermes (INC037, a build that starved olympus1).
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Full test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f scripts/test.sh ]; then
+            echo "Tests: scripts/test.sh"
+            bash scripts/test.sh
+            exit 0
+          fi
+          files="$(git ls-files)"
+          js="$(grep -E '\.(test|spec)\.[cm]?[jt]sx?$' <<< "$files" || true)"
+          py="$(grep -E '(^|/)(test_[^/]*|[^/]*_test)\.py$' <<< "$files" || true)"
+          if [ -z "$js$py" ]; then
+            echo "::notice::No test files in this repository: nothing to run."
+            exit 0
+          fi
+          if [ -n "$js" ]; then
+            has_test="$([ -f package.json ] && node -p 'Boolean((require("./package.json").scripts || {}).test)' || echo false)"
+            if [ "$has_test" != true ]; then
+              echo "::error::There are JavaScript test files but package.json has no test script. Add one, or add scripts/test.sh."
+              exit 1
+            fi
+            echo "Tests: npm test"
+            if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+            npm test
+          fi
+          if [ -n "$py" ]; then
+            echo "Tests: pytest"
+            python3 -m venv "$RUNNER_TEMP/venv"
+            "$RUNNER_TEMP/venv/bin/pip" install -q pytest
+            if grep -q '^\[build-system\]' pyproject.toml 2>/dev/null; then
+              "$RUNNER_TEMP/venv/bin/pip" install -q -e ".[dev]"
+            elif [ -f requirements.txt ]; then
+              "$RUNNER_TEMP/venv/bin/pip" install -q -r requirements.txt
+            fi
+            "$RUNNER_TEMP/venv/bin/python" -m pytest
+          fi
