@@ -1,0 +1,12 @@
+name: Tests
+
+# Runs the full tests before a pull request merges; GitHub requires the check "tests / run".
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: ./.github/workflows/repo-tests.yml
