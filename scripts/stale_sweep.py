@@ -20,6 +20,10 @@ TERMINAL = {'done', 'completed', 'closed', 'archived', 'descoped', 'killed'}
 
 
 
+class OpsRefused(ValueError):
+    """The ops server's own answer, safe to print: it names the bad field, never a credential."""
+
+
 def rpc(name, args, token):
     if not token:
         raise ValueError('missing scoped credential')
@@ -31,7 +35,8 @@ def rpc(name, args, token):
         outer = json.load(resp)
     result = outer.get('result', {})
     if outer.get('error') or result.get('isError'):
-        raise ValueError('ops call failed: ' + name)
+        reason = (result.get('content') or [{}])[0].get('text') or (outer.get('error') or {}).get('message') or 'no reason'
+        raise OpsRefused(f'{name}: {reason[:200]}')
     return json.loads(result['content'][0]['text'])
 
 
@@ -94,7 +99,8 @@ def post_report(report, token):
     detail = {**report, 'finding_counts': dict(kinds), 'findings': report['findings'][:25],
               'omitted_findings': max(0, len(report['findings']) - 25)}
     result = rpc('append_worklog', {'author': 'devops-lead', 'project': 'governance-evolution-sprint',
-        'summary': summary[:280], 'detailed': json.dumps(detail, ensure_ascii=False),
+        'summary': summary[:280], 'bluf': 'Daily stale sweep finished', 'entry_kind': 'bot-receipt', 'tasks': ['N/A'],
+        'detailed': json.dumps(detail, ensure_ascii=False),
         'tags': ['daily-stale-sweep', 'row-22', 'review-candidates']}, token)
     uuid.UUID(result['id']) # A success response without a persisted row ID is not sufficient.
 
@@ -216,6 +222,9 @@ def main():
         if args.post: post_report(report, os.environ.get('OPS_SERVER_TOKEN'))
         print('Stale sweep finished; report saved; worklog ' + ('recorded' if args.post else 'not requested'))
         return 1 if github['failed'] else 0
+    except OpsRefused as exc:
+        print(f'Stale sweep failed: ops server refused {exc}', file=sys.stderr)
+        return 1
     except Exception as exc:
         print('Stale sweep failed: ' + type(exc).__name__, file=sys.stderr)
         return 1

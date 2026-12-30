@@ -483,7 +483,16 @@ jobs:
             -q '"state=" + .state + " merged=" + (if .mergedAt then "yes" else "no" end) + " labels=" + ([.labels[].name] | join("+") | if . == "" then "none" else . end)' 2>/dev/null || echo "facts-unavailable")
           SUMMARY="PR #${PR} review run ${{ github.run_id }}: step=${{ steps.review.outcome }}, claude=${CLAUDE_STATE}, ${FACTS}"
           SUMMARY=$(printf '%s' "$SUMMARY" | head -c 279)
-          PAYLOAD=$(jq -n --arg s "$SUMMARY" --arg idem "$IDEM_TAG" --arg proj "${{ inputs.worklog_project }}" '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"append_worklog",arguments:{author:"devops-lead",project:$proj,summary:$s,surface:"claude-cloud",tags:["vault-pr","pr-review","deterministic-bookkeeping",$idem]}}}')
+          # The server refuses an entry without `bluf` and `tasks` (rule of 2026-12-22). `bluf` is the line
+          # Daniel reads: at most 7 plain words, no digits. `bot-receipt` = a script wrote this, not a session.
+          case "${{ steps.review.outcome }}|${CLAUDE_STATE}|${FACTS}" in
+            success\|ran\|*merged=yes*)       BLUF="DevOps lead merged a pull request" ;;
+            success\|ran\|*escalate-daniel*)  BLUF="DevOps lead escalated a pull request" ;;
+            success\|ran\|*)                  BLUF="DevOps lead reviewed a pull request" ;;
+            success\|*)                       BLUF="Pull request review skipped, Daniel reviews it" ;;
+            *)                                BLUF="Pull request review failed to run" ;;
+          esac
+          PAYLOAD=$(jq -n --arg s "$SUMMARY" --arg bluf "$BLUF" --arg idem "$IDEM_TAG" --arg proj "${{ inputs.worklog_project }}" '{jsonrpc:"2.0",id:1,method:"tools/call",params:{name:"append_worklog",arguments:{author:"devops-lead",project:$proj,summary:$s,bluf:$bluf,tasks:["N/A"],entry_kind:"bot-receipt",surface:"claude-cloud",tags:["vault-pr","pr-review","deterministic-bookkeeping",$idem]}}}')
           UUID_REGEX='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           OK=0
           ROW_ID=""
@@ -511,6 +520,7 @@ jobs:
             gh pr edit "$PR" --remove-label worklog-write-failed 2>/dev/null || true
           else
             ERRTEXT=$(printf '%s' "$RESP" | jq -r '.result.content[0].text // .error.message // "no-response"' 2>/dev/null | head -c 120 || echo "unparseable-response")
+            echo "WORKLOG_NOT_SAVED=1" >> "${GITHUB_ENV:-/dev/null}"
             echo "::notice::WORKLOG_PENDING ${SUMMARY} | server said: ${ERRTEXT} | idem=${IDEM_TAG}"
             gh label create worklog-write-failed --color D93F0B 2>/dev/null || true
             gh pr edit "$PR" --add-label worklog-write-failed 2>/dev/null || true
@@ -622,6 +632,11 @@ jobs:
               CONTENT=$(printf 'Failure Cause: %s\nNext Step: %s\nRetry: %s' "$CAUSE" "$NEXT" "$RETRY")
               ;;
           esac
+
+          # A refused worklog entry must reach Daniel: from 2026-12-22 to 2026-12-30 only a label showed it.
+          if [ "${WORKLOG_NOT_SAVED:-0}" = "1" ]; then
+            CONTENT=$(printf '%s\n\nWorklog entry not saved. Claude to read the server reason in the run log and fix the entry.' "$CONTENT")
+          fi
 
           TEXT=$(printf '%s PR Review #%s: %s\nSummary: %s\n\n%s\n\n> %s' \
             "$EMOJI" "$PR" "$STATUS_WORD" "$CHANGE_SUMMARY" "$CONTENT" "$RUN_LINK")
