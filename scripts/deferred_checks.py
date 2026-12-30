@@ -205,6 +205,7 @@ def run(registry, *, gh, read_rpc, ops_rpc, send, now, simulate_stale_heartbeat=
             return
         ops_rpc('append_worklog', {'author': 'devops-lead', 'project': 'governance-evolution',
                                    'summary': (marker + ': ' + text)[:280],
+                                   'bluf': 'Deferred check raised an alarm', 'entry_kind': 'bot-receipt', 'tasks': ['N/A'],
                                    'tags': ['deferred-check-alarm', 'deferred-check']})
         alarms_today.add(marker)
         counts['alarms'] += 1
@@ -256,6 +257,7 @@ def run(registry, *, gh, read_rpc, ops_rpc, send, now, simulate_stale_heartbeat=
         summary = f"deferred-check {verdict.upper()} {entry['row']} ({entry['external_id']})"
         result = ops_rpc('append_worklog', {
             'author': 'devops-lead', 'project': entry['project'], 'summary': summary[:280],
+            'bluf': f'Deferred check {verdict}ed', 'entry_kind': 'bot-receipt', 'tasks': [entry['row']],
             'detailed': json.dumps({'row': entry['row'], 'external_id': entry['external_id'], 'verdict': verdict,
                                     'evidence': ev, 'check': entry['check']}, ensure_ascii=False),
             'tags': ['deferred-check', verdict, row_tag]})
