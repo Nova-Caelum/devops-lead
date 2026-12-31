@@ -142,19 +142,19 @@ class MergeGate(unittest.TestCase):
 
     # --- a red check is not an escalation: it holds the pull request only while it is red ---------
 
-    def attempt(self, conclusion, labels):
+    def attempt(self, conclusion, labels, head=SHA):
         """One review attempt of a clean diff. Returns (gate line, labels on the pull request afterwards, gh calls)."""
-        _, last, _, calls = self.run_gate([ok(runs_body(run_record(1, conclusion=conclusion)))], labels=labels)
+        _, last, _, calls = self.run_gate([ok(runs_body(run_record(1, conclusion=conclusion)))], labels=labels, head=head)
         return last, ('escalate-daniel' if is_escalated(last) else labels), calls
 
-    def test_review_rerun_after_the_check_turns_green_merges(self):
+    def test_green_check_merges_on_a_rerun_and_on_the_next_commit(self):
         last, labels, calls = self.attempt('failure', '')
         self.assertTrue(last.startswith('GATE=refused - CI failed'), last)
         last, labels, calls = self.attempt('failure', labels)
         self.assertTrue(last.startswith('GATE=refused - CI failed'), last)
         self.assertNotIn('pr merge', calls)
-        last, labels, calls = self.attempt('success', labels)
-        self.assertEqual(last, 'GATE=merged')
+        for head in (SHA, 'b' * 40):
+            self.assertEqual(self.attempt('success', labels, head)[0], 'GATE=merged')
 
     def test_every_other_refusal_still_escalates(self):
         for line in ('GATE=refused - PR is labelled escalate-daniel', 'GATE=refused - PR was labelled escalate-daniel while waiting',
@@ -172,15 +172,15 @@ class MergeGate(unittest.TestCase):
             self.assertEqual((rc, last), (3, 'GATE=refused - PR is labelled escalate-daniel'))
             self.assertNotIn('pr merge', calls)
 
-    def test_gate_reads_nothing_the_author_writes(self):
+    def test_gate_never_reads_pull_request_text(self):
         _, last, _, calls = self.run_gate([ok(runs_body(run_record(1)))])
         self.assertEqual(last, 'GATE=merged')
         fields = {field for asked in re.findall(r'--json (\S+)', calls) for field in asked.split(',')}
         self.assertEqual(fields, {'state', 'headRefOid', 'labels', 'autoMergeRequest'})
 
-    # --- a required check that never reported ---------------------------------------------------
+    # --- a required check that never reported: GitHub holds the merge, the gate must not force it ---
 
-    def test_missing_required_check_is_queued_never_forced(self):
+    def test_merge_held_by_github_is_queued_never_forced(self):
         rc, last, out, calls = self.run_gate([ok(REVIEW_ONLY)], after_merge='OPEN queued')
         self.assertTrue(last.startswith('GATE=merge-queued'), last)
         merge = next(line for line in calls.splitlines() if line.startswith('pr merge'))
