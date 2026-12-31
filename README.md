@@ -18,11 +18,13 @@ For each pull request, the reviewer:
 4. Posts a verdict comment with a one-line change summary and, if it escalates, a one-line reason.
 5. Either queues a squash auto-merge, or applies an escalation label and stops.
 
+A failed CI check is neither. The pull request stays open without the label, and re-running the review after the check passes can merge it. The label means only that a human must decide, so nothing in the review removes it.
+
 Deterministic workflow steps, not the model, then record the outcome and send the escalation notice.
 
 ## Guardrails
 
-- **Narrow tools.** The model may only read files and run `gh pr diff`, `view`, `comment`, `merge`, `edit` and `label create`, plus inline review comments. It cannot run arbitrary shell commands.
+- **Narrow tools.** The model may only read files and run `gh pr diff`, `view`, `comment`, `merge`, `edit` and `label create`, plus inline review comments. It cannot run arbitrary shell commands or remove a label.
 - **No secrets in the model's hands.** Commands that expand environment variables are denied, so the model cannot make authenticated calls itself. Logging and notification run in separate workflow steps, where secrets stay out of the prompt.
 - **Bot pull requests never auto-merge** unless a human has added a `human-approved` label.
 - **Tamper-safe persona.** The persona is read from the caller's default branch or a pinned external ref, never from the pull request under review.

@@ -315,6 +315,7 @@ jobs:
             PR AUTHOR TYPE: ${{ github.event.pull_request.user.type }}
             PR HEAD SHA: ${{ github.event.pull_request.head.sha }}
             RUN ID: ${{ github.run_id }}
+            RUN ATTEMPT: ${{ github.run_attempt }}
 
             You are acting as DevOps-Lead (full persona instructions appended below via
             --append-system-prompt) reviewing a pull request against `${{ github.repository }}`
@@ -322,6 +323,10 @@ jobs:
             comment, and merge-or-escalate.
 
             ## Task
+            This attempt has not reviewed anything yet. Comments and labels already on the PR come from
+            earlier attempts or earlier commits, even when they carry this RUN ID. Do every step below in
+            full, and never stop because an earlier comment says the work is done. An `escalate-daniel`
+            label stays on whatever you conclude now: you cannot remove it, and the gate obeys it.
             0. FIRST: Read `${{ inputs.persona_path }}`.
                That file IS your persona and operating instructions (DevOps-Lead). Adopt it
                fully before proceeding — it defines your review discipline, caps, and tone.
@@ -335,6 +340,9 @@ jobs:
                policy, merge when no listed condition applies; uncertainty alone holds
                only for the security conditions. Apply explicit repo-specific path holds
                literally; do not invent additional path holds.
+               Leave CI results to the gate in step 6: a check that failed or has not finished is never your
+               reason to escalate, even where a list above or the persona names it, because the gate does
+               not merge then. A diff that changes a check is different: judge it by the list above.
             3. Self-PR safety (PRD AD-8 / Q4): hold ONLY when PR AUTHOR TYPE is exactly
                `Bot`, unless the PR carries a `human-approved` label. A `User` author is
                not self-PR-blocked, including agent-authored work submitted by a human
@@ -360,14 +368,19 @@ jobs:
                attempted; this step supersedes any persona text about running it or about GitHub
                waiting for CI. The gate merges only when every other CI workflow run on this exact
                commit has completed successfully, waiting for runs still in flight (it can take many
-               minutes — wait for it to return). Its last output line is `GATE=<outcome>`. Never retry
-               it, never work around it, and quote its GATE line rather than describing CI yourself.
+               minutes — wait for it to return). Its last output line is `GATE=<outcome>`. Never run it twice
+               in one attempt, never work around it, and quote its GATE line rather than describing CI yourself.
                - `GATE=merged` or `GATE=merge-queued`: done.
                - `GATE=refused - head moved ...`: nothing more to do; a newer review run handles it.
+               - `GATE=refused - CI failed ...`: NOT merged, and NOT an escalation: nobody has to decide
+                 anything. Post one short extra `gh pr comment` whose only content is a line
+                 `NOT-MERGED: <the gate's reason>. Re-run this review when the check passes.` Add no
+                 label and write no ESCALATION-REASON line. Then you are done.
                - any other `GATE=refused ...` or `GATE=merge-failed ...`: the PR is NOT merged — treat
                  it as ESCALATE (step 7) and use the gate's reason as the ESCALATION-REASON.
-            7. If ESCALATE (a refusing gate counts: first post one short extra `gh pr comment` whose
-               only content is a line `ESCALATION-REASON: <the gate's reason in one sentence>`): apply
+            7. If ESCALATE (a refusing gate counts, except for `CI failed`: first post one short extra
+               `gh pr comment` whose only content is a line
+               `ESCALATION-REASON: <the gate's reason in one sentence>`): apply
                the escalation label via
                `gh pr edit ${{ github.event.pull_request.number }} --add-label escalate-daniel`
                (create the label first with `gh label create` if it doesn't exist yet,
@@ -389,6 +402,7 @@ jobs:
             --model claude-sonnet-5
             --max-turns 35
             --allowedTools "Read,Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(${{ runner.temp }}/devops-lead-merge-gate.sh:*),Bash(gh pr edit:*),Bash(gh pr view:*),Bash(gh label create:*),mcp__github_inline_comment__create_inline_comment"
+            --disallowedTools "Bash(gh pr edit *--remove-label*)"
 
       - name: Loud failure (label + comment when the review did not run to completion)
         # 2026-10-05: a review run that died (e.g. a 429 monthly-spend-limit error, 2026-09-30) went red with
@@ -530,15 +544,15 @@ jobs:
         # Single deterministic notify step (2026-07-18, replaces the former
         # "Escalation notice" + "Notify Daniel on failure" pair). Every PR
         # review pings once, in Daniel's template:
-        #   [emoji] PR Review #[X]: [Pass/Fail/Escalation]
+        #   [emoji] PR Review #[X]: [Pass/Not merged/Fail/Escalation]
         #   Summary: [one sentence]
         #
         #   (type-specific content)
         #
         #   > [run link]
         # Content is sourced, never invented: Summary/Escalation-reason come
-        # from CHANGE-SUMMARY:/ESCALATION-REASON: markers the model is
-        # instructed to emit in its PR comment (step 5 above); Fail content
+        # from CHANGE-SUMMARY:/ESCALATION-REASON:/NOT-MERGED: markers the model is
+        # instructed to emit in its PR comments (steps 5 and 6 above); Fail content
         # is derived from claude-execution-output.json + case-mapped causes.
         # hook-secret-handling: tokens only in curl args, -sS only, no -v/set -x,
         # no blob-dumping API responses, vars unset after use.
@@ -561,7 +575,7 @@ jobs:
           PR=${{ github.event.pull_request.number }}
           RUN_LINK="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
-          # --- classify: fail (review step didn't succeed) / escalation (label) / pass ---
+          # --- classify: fail (review step didn't succeed) / escalation (label) / pass (merged or queued) / not-merged ---
           # Layer one: validation-skip (workflow-change PR, model never ran) is
           # escalation-with-specific-reason; the worklog step already labeled it.
           VALIDATION_SKIP=0
@@ -569,8 +583,7 @@ jobs:
           if [ "${{ steps.review.outcome }}" != "success" ]; then
             TYPE="fail"
           else
-            HAS_ESC=$(gh pr view "$PR" --json labels -q '[.labels[].name] | contains(["escalate-daniel"])' 2>/dev/null || echo "false")
-            if [ "$HAS_ESC" = "true" ]; then TYPE="escalation"; else TYPE="pass"; fi
+            TYPE=$(gh pr view "$PR" --json labels,state,autoMergeRequest -q 'if any(.labels[]; .name == "escalate-daniel") then "escalation" elif .state == "MERGED" or .autoMergeRequest != null then "pass" else "not-merged" end' 2>/dev/null || echo "not-merged")
           fi
 
           if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_DANIEL_CHAT_ID:-}" ]; then
@@ -589,6 +602,13 @@ jobs:
             pass)
               EMOJI="🟢"; STATUS_WORD="Pass"
               CONTENT="Successful - no issue"
+              ;;
+            not-merged)
+              EMOJI="🟠"; STATUS_WORD="Not merged"
+              CONTENT=$(printf '%s\n' "$COMMENTS" | grep '^NOT-MERGED:' | tail -n 1 | sed 's/^NOT-MERGED:[[:space:]]*//' || true)
+              if [ -z "$CONTENT" ]; then
+                CONTENT="The review ended without a merge or an escalation — see its comments on the PR."
+              fi
               ;;
             escalation)
               EMOJI="🟡"; STATUS_WORD="Escalation"
