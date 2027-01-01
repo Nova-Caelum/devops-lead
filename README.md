@@ -69,7 +69,7 @@ Pin to a commit SHA, not `@main`, so a change here is reviewed before it reaches
 
 ## Reporting overrides
 
-The escalation label is soft: a PR can be merged over it. `.github/workflows/escalation-override-report.yml` runs from this repository, finds every PR merged while it carried the label, and sends one Telegram message per PR with the objection, who merged it, and the merger's stated reason. Details: [docs/escalation-override-report.md](docs/escalation-override-report.md).
+The escalation label is soft: a PR can be merged over it. `.github/workflows/escalation-override-report.yml` runs from this repository, finds every PR merged while it carried the label, and sends one Telegram message per PR with the objection, who merged it, and the merger's stated reason. It then takes the label off. Details: [docs/escalation-override-report.md](docs/escalation-override-report.md).
 
 ## Status
 

@@ -2,7 +2,7 @@
 
 Daniel reviewed: no
 
-The reviewer's `escalate-daniel` label is a soft gate: a PR can still be merged over it. This job never blocks a merge. After the fact, it sends Daniel one Telegram message per PR that was merged while it carried the label, so he can review.
+The reviewer's `escalate-daniel` label is a soft gate: a PR can still be merged over it. This job never blocks a merge. After the fact, it sends Daniel one Telegram message per PR that was merged while it carried the label, so he can review. Then it takes the label off: the merge settled the escalation.
 
 ## The message
 
@@ -15,10 +15,11 @@ One message per PR, plain text:
 
 ## How it works
 
-`.github/workflows/escalation-override-report.yml` runs `scripts/escalation_override_report.py` every 15 minutes from this repository. One org-wide search (`is:pr is:merged label:escalate-daniel`) covers every reviewed repo; no caller repo is edited.
+`.github/workflows/escalation-override-report.yml` runs `scripts/escalation_override_report.py` from this repository. The schedule asks for every 15 minutes; GitHub starts it about three or four times a day (observed 2026-12-28 to 31). One org-wide search (`is:pr is:merged label:escalate-daniel`) covers every reviewed repo; no caller repo is edited.
 
 - **Report once.** The mark is the label `escalation-override-reported` on the PR; the search excludes it, and each PR is re-read before it is claimed, so search-index lag cannot double-send. To send a PR again, remove the label.
 - **Order is claim, send, give the claim back on failure.** A token that cannot write labels fails on the first claim and sends nothing; it can never loop on the same PRs. If the send fails, the label is removed so the next run retries. If that removal also fails, the run exits non-zero and names the PR (`ROLLBACK_FAILED`).
+- **Clear the label.** A PR that is merged and reported loses `escalate-daniel`; `escalation-override-reported` stays as the record. An open PR, or a merge whose message was not delivered, keeps the label. A removal that fails is counted and retried on the next run. At most 50 per run. To count past escalations, search for either label: `label:escalate-daniel,escalation-override-reported`.
 - **Floor.** Only PRs merged on or after `2026-10-18T00:00:00Z` (`SINCE` in the script) are reported. Older merges already carry the label by the hundred and are not part of this.
 - **Settling time.** A PR must have been merged 10 minutes ago, so the merger has time to post the reason and the search index to catch up.
 - **Cap.** At most 10 PRs per run, oldest first; the rest wait for the next run.
@@ -49,4 +50,4 @@ Scheduled workflows in a public repository are disabled by GitHub after 60 days 
 
 ## Validation
 
-`python3 -m unittest test_escalation_override_report.py` covers the objection parser, the reason matcher, message limits, the claim/send/rollback order, report-once across runs and a stale search index, the floor, the settling time, the cap, token-free errors and public-log silence. It does not attest scheduled delivery from Actions until the secrets and the switch are in place.
+`python3 -m unittest test_escalation_override_report.py` covers the objection parser, the reason matcher, message limits, the claim/send/rollback order, report-once across runs and a stale search index, the floor, the settling time, the caps, clearing the label, token-free errors and public-log silence. It does not attest scheduled delivery from Actions until the secrets and the switch are in place.

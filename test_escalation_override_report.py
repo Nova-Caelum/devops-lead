@@ -60,6 +60,10 @@ class FakeGH:
                 found.append({'repo': repo, 'number': number, 'merged_at': p['merged_at']})
         return found
 
+    def search_reported(self):
+        return [{'repo': repo, 'number': number, 'merged_at': p['merged_at']} for (repo, number), p in self.pulls.items()
+                if p['merged'] and {'escalate-daniel', report.REPORTED_LABEL} <= {l['name'] for l in p['labels']}]
+
     def pull(self, repo, number):
         return self.pulls[(repo, number)]
 
@@ -73,7 +77,7 @@ class FakeGH:
         self.pulls[(repo, number)]['labels'].append({'name': label})
 
     def remove_label(self, repo, number, label):
-        self.events.append('unclaim')
+        self.events.append('unclaim' if label == report.REPORTED_LABEL else 'clear')
         if self.fail_remove:
             raise report.GhError('HTTP 500')
         p = self.pulls[(repo, number)]
@@ -190,7 +194,7 @@ class ReportOnceTests(unittest.TestCase):
         gh = FakeGH([make_pull()])
         send = Sender(gh)
         summary, _ = run(gh, send)
-        self.assertEqual(gh.events, ['search', 'claim', 'send'])
+        self.assertEqual(gh.events, ['search', 'claim', 'send', 'clear'])
         self.assertEqual((summary.sent, summary.failed), (1, 0))
         self.assertIn(report.REPORTED_LABEL, [l['name'] for l in gh.pulls[('o/r', 1)]['labels']])
 
@@ -221,6 +225,48 @@ class ReportOnceTests(unittest.TestCase):
         self.assertEqual(gh.events, ['search', 'claim', 'send', 'unclaim'])
         self.assertEqual((summary.sent, summary.failed), (0, 1))
         self.assertNotIn(report.REPORTED_LABEL, [l['name'] for l in gh.pulls[('o/r', 1)]['labels']])
+
+    def labels(self, gh, number=1):
+        return {l['name'] for l in gh.pulls[('o/r', number)]['labels']}
+
+    def test_a_reported_merge_loses_the_escalation_label_and_keeps_the_record(self):
+        gh = FakeGH([make_pull(labels=('escalate-daniel', 'docs'))])
+        summary, _ = run(gh, Sender(gh))
+        self.assertEqual(gh.events, ['search', 'claim', 'send', 'clear'])
+        self.assertEqual(self.labels(gh), {'docs', report.REPORTED_LABEL})
+        self.assertEqual((summary.cleared, summary.failed), (1, 0))
+
+    def test_a_merge_that_could_not_be_reported_keeps_the_escalation_label(self):
+        gh = FakeGH([make_pull()])
+        run(gh, Sender(gh, fail=True))
+        self.assertEqual(self.labels(gh), {'escalate-daniel'})
+
+    def test_an_open_pr_never_loses_the_escalation_label(self):
+        gh = FakeGH([make_pull(merged=False), make_pull(number=2, merged=False, labels=('escalate-daniel', report.REPORTED_LABEL))])
+        summary, _ = run(gh, Sender(gh))
+        self.assertEqual((gh.events, summary.cleared), (['search'], 0))
+
+    def test_a_label_that_could_not_be_cleared_fails_loudly_and_is_cleared_on_the_next_run(self):
+        gh = FakeGH([make_pull()], fail_remove=True)
+        send = Sender(gh)
+        summary, out = run(gh, send)
+        self.assertIn('FAILED clear o/r#1', out)
+        self.assertTrue(summary.exit_code())
+        gh.fail_remove = False
+        run(gh, send)
+        self.assertEqual(self.labels(gh), {report.REPORTED_LABEL})
+        self.assertEqual(len(send.texts), 1)
+
+    def test_clearing_is_capped_per_run(self):
+        gh = FakeGH([make_pull(number=n, labels=('escalate-daniel', report.REPORTED_LABEL)) for n in range(1, 5)])
+        with patch.object(report, 'MAX_CLEARED_PER_RUN', 3):
+            summary, _ = run(gh, Sender(gh))
+        self.assertEqual(summary.cleared, 3)
+
+    def test_an_explicit_pr_clears_only_itself(self):
+        gh = FakeGH([make_pull(), make_pull(number=2, labels=('escalate-daniel', report.REPORTED_LABEL))])
+        run(gh, Sender(gh), only=('o/r', 1))
+        self.assertEqual((self.labels(gh), self.labels(gh, 2)), ({report.REPORTED_LABEL}, {'escalate-daniel', report.REPORTED_LABEL}))
 
     def test_a_failed_rollback_is_loud(self):
         gh = FakeGH([make_pull()], fail_remove=True)
@@ -289,6 +335,17 @@ class GitHubTests(unittest.TestCase):
                      '-label:' + report.REPORTED_LABEL, 'merged:>=2026-10-18T00:00:00Z'):
             self.assertIn(part, q)
         self.assertEqual(found, [{'repo': 'o/r', 'number': 7, 'merged_at': OLD}])
+
+    def test_reported_search_takes_merged_prs_with_both_labels_only(self):
+        seen = []
+
+        def fake(args):
+            seen.append(args)
+            return json.dumps({'items': []})
+        report.GitHub(fake).search_reported()
+        q = [a for a in seen[0] if a.startswith('q=')][0]
+        for part in ('org:Nova-Caelum', 'is:merged', ' label:escalate-daniel', ' label:' + report.REPORTED_LABEL):
+            self.assertIn(part, q)
 
     def test_claim_creates_the_label_when_missing_and_tolerates_it_existing(self):
         for exists in (False, True):
