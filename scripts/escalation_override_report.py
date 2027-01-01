@@ -4,6 +4,7 @@
 The label is a soft gate: a PR can be merged over it. This job never blocks anything. It finds merged PRs that still
 carry the label, builds one message per PR (what the reviewer objected to, who merged it, and the reason the merger gave),
 and sends it. Report-once state lives on the PR itself as the `escalation-override-reported` label.
+The merge settles the escalation, so a reported PR then loses the escalate-daniel label; the reported mark is the record.
 
 Order is claim, send, and give the claim back if the send fails. A token that cannot write labels therefore fails on the
 first claim and sends nothing, instead of re-sending the same PRs on every run.
@@ -29,6 +30,7 @@ REPORTED_COLOR, REPORTED_DESCRIPTION = '5319E7', 'Merge over an escalation was r
 SINCE = '2026-10-18T00:00:00Z'  # the day Daniel asked for this; 270 older merged PRs carry the label and are not reported
 MIN_AGE = timedelta(minutes=10)  # lets a merger post the reason and the search index settle
 MAX_PER_RUN = 10
+MAX_CLEARED_PER_RUN = 50
 REASON_PREFIX = 'Merged over escalation because:'
 NO_REASON = 'no reason given'
 ESCALATION_HEADING = re.compile(r'^##\s+DevOps-Lead review\b[^\n]*Escalation', re.I)
@@ -62,7 +64,13 @@ class GitHub:
         return json.loads(out) if out.strip() else None
 
     def search_merged(self, since):
-        q = f'org:{ORG} is:pr is:merged label:{ESCALATE_LABEL} -label:{REPORTED_LABEL} merged:>={since}'
+        return self.search(f'-label:{REPORTED_LABEL} merged:>={since}')
+
+    def search_reported(self):
+        return self.search(f'label:{REPORTED_LABEL}')
+
+    def search(self, terms):
+        q = f'org:{ORG} is:pr is:merged label:{ESCALATE_LABEL} {terms}'
         data = self.api('search/issues', f'q={q}', 'per_page=100', 'sort=updated', 'order=asc')
         return [{'repo': i['repository_url'].rsplit('/repos/', 1)[1], 'number': i['number'],
                  'merged_at': (i.get('pull_request') or {}).get('merged_at')} for i in data['items']]
@@ -208,6 +216,8 @@ class Summary:
     skipped: int = 0
     failed: int = 0
     lost: list = field(default_factory=list)  # claimed, send failed, claim could not be given back: not delivered
+    reported: list = field(default_factory=list)  # (repo, number) sent in this run
+    cleared: int = 0
 
     def exit_code(self):
         return 1 if self.failed or self.lost else 0
@@ -248,9 +258,22 @@ def report_pr(gh, send, repo, number, *, now, since, min_age, explicit, dry_run,
             out(f'ROLLBACK_FAILED {repo}#{number}: the message was NOT delivered; remove the {REPORTED_LABEL} label to retry')
         return True
     summary.sent += 1
+    summary.reported.append((repo, number))
     if explicit:
         out(f'sent {repo}#{number}: telegram message_id={message_id}')
     return True
+
+
+def clear_flags(gh, refs, summary, out):
+    """Take the escalation label off merged, reported PRs. A failure is retried: the next run finds both labels again."""
+    for repo, number in refs[:MAX_CLEARED_PER_RUN]:
+        try:
+            gh.remove_label(repo, number, ESCALATE_LABEL)
+            summary.cleared += 1
+        except GhError as e:
+            if str(e) != 'HTTP 404':  # 404 = already gone (search-index lag)
+                summary.failed += 1
+                out(f'FAILED clear {repo}#{number}: GhError {e}')
 
 
 def run(gh, send, *, now, since=SINCE, min_age=MIN_AGE, max_per_run=MAX_PER_RUN, only=None, dry_run=False, out=print):
@@ -267,6 +290,9 @@ def run(gh, send, *, now, since=SINCE, min_age=MIN_AGE, max_per_run=MAX_PER_RUN,
         if report_pr(gh, send, repo, number, now=now, since=since, min_age=min_age, explicit=bool(only),
                      dry_run=dry_run, summary=summary, out=out):
             attempted += 1
+    if not dry_run:
+        earlier = [] if only else [(f['repo'], f['number']) for f in gh.search_reported()]
+        clear_flags(gh, list(dict.fromkeys(summary.reported + earlier)), summary, out)
     return summary
 
 
@@ -294,7 +320,7 @@ def main(argv=None, *, gh=None, env=None, sender=None, now=None):
     except (GhError, KeyError, ValueError) as e:
         print(f'ERROR: {type(e).__name__} {e if isinstance(e, GhError) else ""}'.strip())
         return 1
-    print(f'sent={summary.sent} skipped={summary.skipped} failed={summary.failed}')
+    print(f'sent={summary.sent} skipped={summary.skipped} cleared={summary.cleared} failed={summary.failed}')
     return summary.exit_code()
 
 
